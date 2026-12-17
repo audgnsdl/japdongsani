@@ -82,6 +82,27 @@ const paths = {
   wave: <path d="M3 12h2l2-6 3 14 3-18 3 14 2-4h3" />,
   plus: <path d="M12 5v14M5 12h14" />,
   layers: <path d="m12 3 9 5-9 5-9-5 9-5Zm9 9-9 5-9-5m18 4-9 5-9-5" />,
+  image: (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <circle cx="8.5" cy="9.5" r="1.5" />
+      <path d="m4 18 5-5 4 4 3-3 4 4" />
+    </>
+  ),
+  zoomIn: (
+    <>
+      <circle cx="11" cy="11" r="7" />
+      <path d="M11 8v6M8 11h6M20 20l-3.5-3.5" />
+    </>
+  ),
+  zoomOut: (
+    <>
+      <circle cx="11" cy="11" r="7" />
+      <path d="M8 11h6M20 20l-3.5-3.5" />
+    </>
+  ),
+  zoomFit: <path d="M9 4H5a1 1 0 0 0-1 1v4m0 6v4a1 1 0 0 0 1 1h4m6 0h4a1 1 0 0 0 1-1v-4m0-6V5a1 1 0 0 0-1-1h-4" />,
+  crossfade: <path d="M3 19c5 0 4-14 9-14s4 14 9 14" />,
 }
 
 export default function Icon({ name, size = 24, strokeWidth = 1.75, ...rest }) {

@@ -6,7 +6,10 @@ import MixTimeline from '../components/MixTimeline.jsx'
 import { useTheme } from '../theme.jsx'
 import {
   renderRegion,
+  silenceRegion,
+  restoreRegion,
   concatBuffers,
+  crossfadeBuffers,
   mixBuffersAt,
   encodeWav,
   encodeMp3,
@@ -24,18 +27,21 @@ export default function AudioEditor() {
   const ctxRef = useRef(null)
   const srcRef = useRef(null)
   const rafRef = useRef(0)
+  const playOptRef = useRef(null) // 지금 재생 중인 옵션 (버퍼 교체 후 이어 재생용)
   const idRef = useRef(0)
   const inputRef = useRef(null)
 
   const [tracks, setTracks] = useState([])
   const [result, setResult] = useState(null) // { buffer, base }
   const [useSelection, setUseSelection] = useState(true)
+  const [crossfade, setCrossfade] = useState(0) // 이어붙일 때 이음새 겹침(초)
   const [format, setFormat] = useState('mp3') // 'mp3' | 'wav'
   const [bitrate, setBitrate] = useState(192)
   const [busy, setBusy] = useState(null)
   const [dragOver, setDragOver] = useState(false)
   const [playing, setPlaying] = useState(null) // 재생 중 id (또는 'result')
   const [pos, setPos] = useState(0)
+  const [resultCursor, setResultCursor] = useState(0) // 결과 파형에서 클릭한 위치
 
   const getCtx = () => {
     if (!ctxRef.current) {
@@ -94,6 +100,7 @@ export default function AudioEditor() {
 
     src.start(0, start, dur)
     srcRef.current = src
+    playOptRef.current = opt
     setPlaying(id)
     setPos(start)
     src.onended = () => stop()
@@ -120,6 +127,36 @@ export default function AudioEditor() {
     else play(t.id, trackOpts(t))
   }
 
+  // 파형에서 클릭한 위치부터 재생. 선택 구간 안이면 구간 끝에서, 밖이면 곡 끝에서 멈춘다.
+  function seekTrack(t, time) {
+    const from = clamp(round3(time), 0, t.buffer.duration)
+    patch(t.id, { cursor: from })
+    const inSel = from >= t.start && from < t.end
+    const to = inSel ? t.end : t.buffer.duration
+    if (to - from < 0.02) {
+      stop()
+      return
+    }
+    play(t.id, {
+      buffer: t.buffer,
+      start: from,
+      end: to,
+      volume: t.volume,
+      fadeIn: from <= t.start + 0.001 ? t.fadeIn : 0,
+      fadeOut: inSel ? t.fadeOut : 0,
+    })
+  }
+
+  function seekResult(time) {
+    const from = clamp(round3(time), 0, result.buffer.duration)
+    setResultCursor(from)
+    if (result.buffer.duration - from < 0.02) {
+      stop()
+      return
+    }
+    play('result', { buffer: result.buffer, start: from, end: result.buffer.duration })
+  }
+
   // ---------- 파일 추가 ----------
   async function addFiles(fileList) {
     const files = Array.from(fileList).filter(
@@ -143,6 +180,8 @@ export default function AudioEditor() {
           fadeIn: 0,
           fadeOut: 0,
           offset: 0,
+          cursor: 0,
+          erased: [], // 지운 구간 기록 (되돌리기용)
           accent: ACCENTS[idRef.current % ACCENTS.length],
         })
       } catch (err) {
@@ -164,21 +203,57 @@ export default function AudioEditor() {
   const patch = (id, fields) =>
     setTracks((ts) => ts.map((t) => (t.id === id ? { ...t, ...fields } : t)))
 
-  function setSelection(id, s, e) {
-    setTracks((ts) =>
-      ts.map((t) => {
-        if (t.id !== id) return t
-        const dur = t.buffer.duration
-        let ns = clamp(s, 0, dur)
-        let ne = clamp(e, 0, dur)
-        if (ns > ne) [ns, ne] = [ne, ns]
-        return { ...t, start: round3(ns), end: round3(ne) }
-      }),
-    )
-  }
+  // 위쪽 띠의 화살표 핸들로 구간 지정
+  const setSelection = (t, s, e) =>
+    patch(t.id, {
+      start: round3(clamp(s, 0, t.buffer.duration)),
+      end: round3(clamp(e, 0, t.buffer.duration)),
+    })
   const setStart = (id, v, t) => patch(id, { start: clamp(round3(v || 0), 0, t.end) })
   const setEnd = (id, v, t) => patch(id, { end: clamp(round3(v || 0), t.start, t.buffer.duration) })
+  const setLen = (t, v) =>
+    patch(t.id, { end: clamp(round3(t.start + (v || 0)), t.start, t.buffer.duration) })
   const resetSel = (t) => patch(t.id, { start: 0, end: round3(t.buffer.duration) })
+
+  // 재생/클릭 위치를 구간 시작(끝)으로 찍기 — 반대쪽 끝은 뒤집히지 않게 같이 민다
+  const markIn = (t, v) => {
+    const m = clamp(round3(v), 0, t.buffer.duration)
+    patch(t.id, { start: m, end: Math.max(t.end, m) })
+  }
+  const markOut = (t, v) => {
+    const m = clamp(round3(v), 0, t.buffer.duration)
+    patch(t.id, { start: Math.min(t.start, m), end: m })
+  }
+
+  // 구간 지우기 — 길이는 그대로 두고 소리만 없앤다
+  const isWhole = (t) => t.start <= 0.001 && t.end >= t.buffer.duration - 0.001
+  function swapBuffer(t, buffer, fields) {
+    patch(t.id, { buffer, ...fields })
+    // 재생 중이면 바뀐 소리로 그 자리에서 이어 재생
+    if (playing === t.id) {
+      const opt = playOptRef.current
+      const end = opt.end ?? buffer.duration
+      if (end - pos > 0.02) play(t.id, { ...opt, buffer, start: pos, end, fadeIn: 0 })
+    }
+  }
+  function eraseSel(t) {
+    const { buffer, removed } = silenceRegion(getCtx(), t.buffer, t.start, t.end)
+    // 지운 뒤 바로 저장·합치기 하면 곡 전체가 나가도록 선택을 전체로 되돌린다
+    swapBuffer(t, buffer, {
+      erased: [...t.erased, { removed, start: t.start, end: t.end }],
+      start: 0,
+      end: round3(buffer.duration),
+    })
+  }
+  function undoErase(t) {
+    const last = t.erased[t.erased.length - 1]
+    if (!last) return
+    swapBuffer(t, restoreRegion(getCtx(), t.buffer, last.removed), {
+      erased: t.erased.slice(0, -1),
+      start: last.start,
+      end: last.end,
+    })
+  }
   const setFade = (id, key, v, selLen) => patch(id, { [key]: clamp(round3(v || 0), 0, selLen) })
 
   function removeTrack(id) {
@@ -221,12 +296,19 @@ export default function AudioEditor() {
   function cutTrack(t) {
     exportBuffer(renderTrackBuffer(t, false), `${stripExt(t.name)}_${t.start.toFixed(3)}-${t.end.toFixed(3)}`)
   }
+  // 결과가 새로 만들어지면 이전 결과 재생은 멈춘다
+  useEffect(() => {
+    setResultCursor(0)
+    if (playing === 'result') stop()
+  }, [result])
+
   function sendToResult(t) {
     setResult({ buffer: renderTrackBuffer(t, false), base: `${stripExt(t.name)}_cut` })
   }
 
   async function combine(mode) {
     if (tracks.length < 2) return
+    const cf = Math.min(crossfade, maxCrossfade) // 선택 구간이 짧아졌으면 그만큼만 겹친다
     setBusy(mode === 'mix' ? '겹치는 중…' : '이어붙이는 중…')
     await new Promise((r) => setTimeout(r, 30))
     const ctx = getCtx()
@@ -235,16 +317,28 @@ export default function AudioEditor() {
       const items = tracks.map((t) => ({ buffer: renderTrackBuffer(t, !useSelection), offset: t.offset }))
       out = mixBuffersAt(ctx, items)
     } else {
-      out = concatBuffers(ctx, tracks.map((t) => renderTrackBuffer(t, !useSelection)))
+      const parts = tracks.map((t) => renderTrackBuffer(t, !useSelection))
+      out = cf > 0 ? crossfadeBuffers(ctx, parts, cf) : concatBuffers(ctx, parts)
     }
-    setResult({ buffer: out, base: `${mode === 'mix' ? 'overlay' : 'merged'}_${tracks.length}tracks` })
+    const tag = mode === 'concat' && cf > 0 ? `_xf${cf}s` : ''
+    setResult({
+      buffer: out,
+      base: `${mode === 'mix' ? 'overlay' : 'merged'}_${tracks.length}tracks${tag}`,
+    })
     setBusy(null)
   }
 
   // 믹스에 들어가는 클립 길이(초)
   const clipLen = (t) => (useSelection ? t.end - t.start : t.buffer.duration)
-  const totalDuration = tracks.reduce((s, t) => s + clipLen(t), 0)
   const mixDuration = tracks.reduce((m, t) => Math.max(m, t.offset + clipLen(t)), 0)
+
+  // 이어붙인 길이 — 크로스페이드로 겹치는 만큼 짧아진다 (겹침은 짧은 쪽 클립의 절반까지)
+  const clipLens = tracks.map(clipLen)
+  const seamOverlap = (a, b) => Math.max(0, Math.min(crossfade, a / 2, b / 2))
+  const concatDuration =
+    clipLens.reduce((s, l) => s + l, 0) -
+    clipLens.slice(1).reduce((s, l, i) => s + seamOverlap(clipLens[i], l), 0)
+  const maxCrossfade = clipLens.length >= 2 ? Math.min(...clipLens) / 2 : 0
 
   return (
     <div className="page">
@@ -280,7 +374,9 @@ export default function AudioEditor() {
           </h1>
           <p className="editor-sub">
             파일을 올려 구간을 자르고(ms 단위), 볼륨·페이드를 조절하고, 여러 곡을 이어붙이거나 겹쳐서
-            MP3·WAV로 저장하세요. 모든 처리는 브라우저 안에서만 이뤄집니다.
+            MP3·WAV로 저장하세요. 파형은 클릭하면 그 위치부터 재생돼요. 구간은 띠 위의 화살표를 끌거나, 원하는
+            위치를 클릭한 뒤 ‘시작으로’·‘끝으로’를 누르거나 숫자로 입력해서 정하고, ‘구간 지우기’로 그 부분의 소리만
+            없앨 수 있어요. 모든 처리는 브라우저 안에서만 이뤄집니다.
           </p>
         </div>
 
@@ -347,6 +443,8 @@ export default function AudioEditor() {
         {tracks.map((t, i) => {
           const isPlaying = playing === t.id
           const selLen = t.end - t.start
+          // 구간을 찍을 기준 위치 — 재생 중이면 재생 헤드, 아니면 마지막으로 클릭한 곳
+          const mark = isPlaying ? round3(pos) : t.cursor
           return (
             <div key={t.id} className="track" style={{ '--accent': t.accent }}>
               <div className="track-head">
@@ -383,7 +481,9 @@ export default function AudioEditor() {
                 end={t.end}
                 accent={t.accent}
                 playhead={isPlaying ? pos : null}
-                onChange={(s, e) => setSelection(t.id, s, e)}
+                cursor={t.cursor}
+                onSeek={(time) => seekTrack(t, time)}
+                onSelect={(s, e) => setSelection(t, s, e)}
               />
 
               <div className="track-controls">
@@ -409,11 +509,51 @@ export default function AudioEditor() {
                     onChange={(e) => setEnd(t.id, parseFloat(e.target.value), t)}
                   />
                 </label>
-                <span className="sel-len">선택 {formatTime(Math.max(0, selLen))}</span>
+                <label className="field">
+                  <span>길이 (초)</span>
+                  <input
+                    type="number"
+                    step="0.001"
+                    min="0"
+                    max={t.buffer.duration - t.start}
+                    value={round3(Math.max(0, selLen))}
+                    onChange={(e) => setLen(t, parseFloat(e.target.value))}
+                  />
+                </label>
+                <div className="field mark-field">
+                  <span>
+                    현재 위치 <b>{formatTime(mark)}</b>
+                  </span>
+                  <div className="mark-btns">
+                    <button className="btn ghost tiny" onClick={() => markIn(t, mark)}>
+                      시작으로
+                    </button>
+                    <button className="btn ghost tiny" onClick={() => markOut(t, mark)}>
+                      끝으로
+                    </button>
+                  </div>
+                </div>
                 <div className="track-actions">
                   <button className="btn ghost" onClick={() => resetSel(t)}>
                     전체 선택
                   </button>
+                  <button
+                    className="btn ghost"
+                    onClick={() => eraseSel(t)}
+                    disabled={selLen <= 0 || isWhole(t)}
+                    title={
+                      isWhole(t)
+                        ? '먼저 시작·끝을 정해 지울 구간을 선택하세요'
+                        : '선택 구간의 소리를 없애요 (곡 길이는 그대로)'
+                    }
+                  >
+                    <Icon name="trash" size={16} /> 구간 지우기
+                  </button>
+                  {t.erased.length > 0 && (
+                    <button className="btn ghost" onClick={() => undoErase(t)}>
+                      <Icon name="back" size={16} /> 지우기 취소
+                    </button>
+                  )}
                   <button className="btn ghost" onClick={() => toggleTrackPlay(t)}>
                     <Icon name={isPlaying ? 'pause' : 'play'} size={16} /> {isPlaying ? '정지' : '구간 재생'}
                   </button>
@@ -480,8 +620,23 @@ export default function AudioEditor() {
                 />
                 <span>선택 구간만 사용 (해제 시 곡 전체)</span>
               </label>
+              <label className="field">
+                <span>크로스페이드 (초)</span>
+                <input
+                  type="number"
+                  step="0.1"
+                  min="0"
+                  max={round3(maxCrossfade)}
+                  value={crossfade}
+                  onChange={(e) =>
+                    setCrossfade(clamp(round3(parseFloat(e.target.value) || 0), 0, maxCrossfade))
+                  }
+                  title="0이면 딱 붙여서 이어붙이고, 값을 주면 그만큼 앞뒤 곡을 겹쳐 자연스럽게 넘어갑니다"
+                />
+              </label>
               <button className="btn ghost big" onClick={() => combine('concat')}>
-                <Icon name="merge" size={18} /> 이어붙이기 ({formatTime(Math.max(0, totalDuration))})
+                <Icon name={crossfade > 0 ? 'crossfade' : 'merge'} size={18} /> 이어붙이기 (
+                {formatTime(Math.max(0, concatDuration))})
               </button>
             </div>
 
@@ -529,18 +684,15 @@ export default function AudioEditor() {
               start={0}
               end={result.buffer.duration}
               accent="#22c55e"
-              readOnly
+              showSelection={false}
               playhead={playing === 'result' ? pos : null}
-              onChange={() => {}}
+              cursor={resultCursor}
+              onSeek={seekResult}
             />
             <div className="result-actions">
               <button
                 className="btn ghost"
-                onClick={() =>
-                  playing === 'result'
-                    ? stop()
-                    : play('result', { buffer: result.buffer, start: 0, end: result.buffer.duration })
-                }
+                onClick={() => (playing === 'result' ? stop() : seekResult(resultCursor))}
               >
                 <Icon name={playing === 'result' ? 'pause' : 'play'} size={16} />{' '}
                 {playing === 'result' ? '정지' : '재생'}

@@ -26,6 +26,16 @@ export const tools = [
     href: '#/tools/audio-editor',
   },
   {
+    id: 'image-resizer',
+    title: '이미지 리사이저',
+    desc: '사진을 올려 적당한 크기·화질로 변환해 JPG·WebP·PNG로 저장',
+    category: 'design',
+    icon: 'image',
+    accent: '#0ea5e9',
+    status: 'ready',
+    href: '#/tools/image-resizer',
+  },
+  {
     id: 'unit-converter',
     title: '단위 변환기',
     desc: '길이·무게·온도 같은 단위를 바로바로 환산',

@@ -13,21 +13,31 @@ export function formatTime(sec) {
   return `${m}:${String(s).padStart(2, '0')}.${String(ms).padStart(3, '0')}`
 }
 
-// 파형 그리기용 진폭 피크 추출 (길이 width)
-export function computePeaks(buffer, width) {
+// 파형 그리기용 min/max 추출.
+// [from, to] 구간(초)을 width 픽셀로 압축해 픽셀마다 최소·최대 진폭을 구한다.
+// 확대해서 픽셀당 샘플이 1개 미만이 되면 샘플 값을 그대로 반복해 계단 형태로 그려진다.
+export function computePeaks(buffer, width, from = 0, to = null) {
   const ch0 = buffer.getChannelData(0)
-  const step = Math.max(1, Math.floor(ch0.length / width))
-  const peaks = new Float32Array(width)
+  const sr = buffer.sampleRate
+  const s = clamp(Math.floor(from * sr), 0, ch0.length - 1)
+  const e = clamp(Math.ceil((to == null ? buffer.duration : to) * sr), s + 1, ch0.length)
+  const span = e - s
+  const min = new Float32Array(width)
+  const max = new Float32Array(width)
   for (let i = 0; i < width; i++) {
-    let peak = 0
-    const start = i * step
-    for (let j = 0; j < step; j++) {
-      const v = Math.abs(ch0[start + j] || 0)
-      if (v > peak) peak = v
+    const a = s + Math.floor((i / width) * span)
+    const b = Math.max(a + 1, s + Math.floor(((i + 1) / width) * span))
+    let lo = Infinity
+    let hi = -Infinity
+    for (let j = a; j < b && j < ch0.length; j++) {
+      const v = ch0[j]
+      if (v < lo) lo = v
+      if (v > hi) hi = v
     }
-    peaks[i] = peak
+    min[i] = lo === Infinity ? 0 : lo
+    max[i] = hi === -Infinity ? 0 : hi
   }
-  return peaks
+  return { min, max }
 }
 
 // [start, end] 구간만 잘라 새 AudioBuffer 반환
@@ -40,6 +50,36 @@ export function sliceBuffer(ctx, buffer, start, end) {
   for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
     out.getChannelData(ch).set(buffer.getChannelData(ch).subarray(s, e))
   }
+  return out
+}
+
+// [start, end] 구간을 무음으로 만든 새 버퍼를 반환 (전체 길이는 그대로).
+// 경계에서 '틱' 소리가 나지 않게 구간 안쪽 3ms를 짧게 페이드한다.
+// removed 는 되돌리기용 원본 샘플 — restoreRegion 에 그대로 넘긴다.
+export function silenceRegion(ctx, buffer, start, end) {
+  const sr = buffer.sampleRate
+  const out = sliceBuffer(ctx, buffer, 0, buffer.duration + 1)
+  const s = clamp(Math.floor(start * sr), 0, out.length)
+  // 화면의 초 값은 ms 단위로 반올림돼 있어, 곡 끝까지면 마지막 샘플까지 포함시킨다
+  const e = end >= buffer.duration - 0.001 ? out.length : clamp(Math.floor(end * sr), s, out.length)
+  const ramp = Math.min(Math.floor(0.003 * sr), Math.floor((e - s) / 2))
+  const channels = []
+  for (let ch = 0; ch < out.numberOfChannels; ch++) {
+    const data = out.getChannelData(ch)
+    channels.push(data.slice(s, e))
+    for (let i = 0; i < ramp; i++) {
+      data[s + i] *= 1 - (i + 1) / ramp
+      data[e - 1 - i] *= 1 - (i + 1) / ramp
+    }
+    data.fill(0, s + ramp, e - ramp)
+  }
+  return { buffer: out, removed: { at: s, channels } }
+}
+
+// silenceRegion 으로 지운 샘플을 되살린 새 버퍼를 반환
+export function restoreRegion(ctx, buffer, removed) {
+  const out = sliceBuffer(ctx, buffer, 0, buffer.duration + 1)
+  removed.channels.forEach((data, ch) => out.getChannelData(ch).set(data, removed.at))
   return out
 }
 
@@ -117,6 +157,78 @@ export function concatBuffers(ctx, buffers) {
       out.getChannelData(ch).set(b.getChannelData(srcCh), offset)
     }
     offset += b.length
+  }
+  return out
+}
+
+// 여러 버퍼를 크로스페이드로 이어붙임.
+// 이음새마다 fade(초)만큼 앞 곡 끝과 뒤 곡 앞을 겹치고, 등파워(sin/cos) 곡선으로
+// 서로 교차시켜 볼륨이 꺼지지 않고 자연스럽게 넘어가게 한다. fade가 0이면 단순 이어붙이기.
+// normalize: 겹치는 순간 합이 ±1을 넘으면 전체를 줄여 클리핑을 방지.
+export function crossfadeBuffers(ctx, buffers, fade = 0, { normalize = true } = {}) {
+  const list = buffers.filter(Boolean)
+  if (!list.length) return null
+  if (list.length === 1 || fade <= 0) return concatBuffers(ctx, list)
+
+  const sr = list[0].sampleRate
+  const numCh = Math.max(...list.map((b) => b.numberOfChannels))
+  const fadeN = Math.max(0, Math.floor(fade * sr))
+
+  // 이음새별 겹침 길이 — 어느 쪽 클립도 절반 넘게 먹지 않도록 제한
+  const overlaps = []
+  for (let i = 1; i < list.length; i++) {
+    overlaps.push(
+      Math.max(0, Math.min(fadeN, Math.floor(list[i - 1].length / 2), Math.floor(list[i].length / 2))),
+    )
+  }
+
+  const totalLen =
+    list.reduce((sum, b) => sum + b.length, 0) - overlaps.reduce((sum, n) => sum + n, 0)
+  const out = ctx.createBuffer(numCh, Math.max(1, totalLen), sr)
+
+  // 각 클립이 시작하는 샘플 위치
+  const starts = []
+  let pos = 0
+  for (let i = 0; i < list.length; i++) {
+    if (i > 0) pos -= overlaps[i - 1]
+    starts.push(pos)
+    pos += list[i].length
+  }
+
+  for (let ch = 0; ch < numCh; ch++) {
+    const od = out.getChannelData(ch)
+    for (let i = 0; i < list.length; i++) {
+      const b = list[i]
+      const sd = b.getChannelData(ch < b.numberOfChannels ? ch : 0)
+      const at = starts[i]
+      const fin = i > 0 ? overlaps[i - 1] : 0 // 앞쪽 크로스페이드 인
+      const fout = i < list.length - 1 ? overlaps[i] : 0 // 뒤쪽 크로스페이드 아웃
+      const foStart = sd.length - fout
+      for (let j = 0; j < sd.length; j++) {
+        let g = 1
+        if (fin > 0 && j < fin) g *= Math.sin((j / fin) * (Math.PI / 2))
+        if (fout > 0 && j >= foStart) g *= Math.cos(((j - foStart) / fout) * (Math.PI / 2))
+        od[at + j] += sd[j] * g
+      }
+    }
+  }
+
+  if (normalize) {
+    let peak = 0
+    for (let ch = 0; ch < numCh; ch++) {
+      const od = out.getChannelData(ch)
+      for (let i = 0; i < od.length; i++) {
+        const a = Math.abs(od[i])
+        if (a > peak) peak = a
+      }
+    }
+    if (peak > 1) {
+      const scale = 1 / peak
+      for (let ch = 0; ch < numCh; ch++) {
+        const od = out.getChannelData(ch)
+        for (let i = 0; i < od.length; i++) od[i] *= scale
+      }
+    }
   }
   return out
 }
